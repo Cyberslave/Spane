@@ -1,0 +1,99 @@
+"""Vacancy crawler: reads sources.txt (job-site pages or RSS feeds), keeps only Lesotho jobs, stores title/company/location/summary + link.
+Obeys robots.txt, waits between requests.   python crawler.py"""
+import os, re, json, time, sqlite3, urllib.robotparser as rp
+import xml.etree.ElementTree as ET
+from datetime import date, timedelta
+from urllib.parse import urljoin, urlparse
+import requests
+from bs4 import BeautifulSoup
+
+DB = os.environ.get("DB_PATH", "labour.db"); UA = "MosebetsiBot/1.0 (Lesotho vacancy aggregator)"
+DISTRICTS = ["Berea", "Butha-Buthe", "Leribe", "Mafeteng", "Maseru", "Mohale's Hoek", "Mokhotlong", "Qacha's Nek", "Quthing", "Thaba-Tseka"]
+TOWNS = {"Hlotse": "Leribe", "Teyateyaneng": "Berea", "Roma": "Maseru", "Maputsoe": "Leribe", "Mapoteng": "Berea"}
+_rob, _last = {}, [0.0]
+
+def ok(url):
+    h = "{0.scheme}://{0.netloc}".format(urlparse(url))
+    if h not in _rob:
+        r = rp.RobotFileParser(h + "/robots.txt")
+        try: r.read()
+        except Exception: r = None
+        _rob[h] = r
+    return _rob[h] is not None and _rob[h].can_fetch(UA, url)
+
+def get(url):
+    if not ok(url): return None
+    time.sleep(max(0, 2 - (time.time() - _last[0]))); _last[0] = time.time()
+    try:
+        r = requests.get(url, headers={"User-Agent": UA}, timeout=15); return r.text if r.ok else None
+    except requests.RequestException: return None
+
+def district_of(text):
+    t = text.lower()
+    for d in DISTRICTS:
+        if d.lower() in t: return d
+    for town, d in TOWNS.items():
+        if town.lower() in t: return d
+    return "Maseru" if "lesotho" in t or "+266" in t else None
+
+def lesotho_only(text, country=""):
+    c = (country or "").strip().lower()
+    if c and c not in ("ls", "lso", "lesotho"): return False
+    return c in ("ls", "lso", "lesotho") or bool(re.search(r"lesotho|\+266|\bmaseru\b|\.ls\b", text, re.I)) or district_of(text) is not None and "south africa" not in text.lower()
+
+def from_jsonld(html, url):
+    out = []
+    for tag in BeautifulSoup(html, "html.parser").find_all("script", type="application/ld+json"):
+        try: data = json.loads(tag.string or "")
+        except ValueError: continue
+        for o in (data.get("@graph", [data]) if isinstance(data, dict) else data):
+            if not isinstance(o, dict) or "JobPosting" not in str(o.get("@type")): continue
+            loc = o.get("jobLocation"); loc = loc[0] if isinstance(loc, list) and loc else loc
+            a = (loc or {}).get("address", {}) if isinstance(loc, dict) else {}
+            org = o.get("hiringOrganization"); org = org.get("name", "") if isinstance(org, dict) else str(org or "")
+            out.append(dict(title=o.get("title", ""), company=org, desc=BeautifulSoup(o.get("description", ""), "html.parser").get_text(" ")[:600],
+                            country=(a.get("addressCountry") or {}).get("name", "") if isinstance(a.get("addressCountry"), dict) else a.get("addressCountry", ""),
+                            place=" ".join([str(a.get("addressLocality", "")), str(a.get("addressRegion", ""))]), until=str(o.get("validThrough", ""))[:10],
+                            url=o.get("url") or url))
+    return out
+
+def from_rss(xml):
+    try: root = ET.fromstring(xml)
+    except ET.ParseError: return []
+    out = []
+    for it in root.iter():
+        if it.tag.split("}")[-1] in ("item", "entry"):
+            g = lambda n: next((c for c in it if c.tag.split("}")[-1] == n), None)
+            link = g("link"); link = (link.get("href") or link.text) if link is not None else ""
+            t, d = g("title"), g("description") or g("summary")
+            out.append(dict(title=(t.text or "") if t is not None else "", company="", desc=BeautifulSoup((d.text or "") if d is not None else "", "html.parser").get_text(" ")[:600],
+                            country="", place="", until="", url=link))
+    return out
+
+def save(con, j):
+    text = " ".join([j["title"], j["company"], j["desc"], j["place"]])
+    if not j["title"] or not j["url"] or not lesotho_only(text, j["country"]): return 0
+    d = district_of(text) or "Maseru"
+    until = j["until"] if re.match(r"\d{4}-\d\d-\d\d$", j["until"]) else str(date.today() + timedelta(days=30))
+    return con.execute("INSERT OR IGNORE INTO vacancies(title,company,description,district,town,skills,closing_date,apply_url,source,source_url,status) "
+                       "VALUES(?,?,?,?,?,?,?,?,'crawler',?,'open')",
+                       (j["title"][:150], j["company"][:120], j["desc"], d, j["place"].strip()[:60], "", until, j["url"], j["url"])).rowcount
+
+def run():
+    if not os.path.exists("sources.txt"): return 0
+    con = sqlite3.connect(DB, timeout=30); n = 0
+    for line in open("sources.txt", encoding="utf-8"):
+        src = line.strip()
+        if not src or src.startswith("#"): continue
+        body = get(src)
+        if not body: continue
+        jobs = from_rss(body) if body.lstrip().startswith("<?xml") or "<rss" in body[:500] else from_jsonld(body, src)
+        if not jobs and "<html" in body[:2000].lower():   # listing page: follow a few job links
+            soup = BeautifulSoup(body, "html.parser")
+            for a in [urljoin(src, x["href"]) for x in soup.find_all("a", href=True) if re.search(r"job|vacanc|career", x["href"], re.I)][:25]:
+                if urlparse(a).netloc == urlparse(src).netloc and (b := get(a)): jobs += from_jsonld(b, a)
+        n += sum(save(con, j) for j in jobs); con.commit()
+    con.execute("UPDATE vacancies SET status='closed' WHERE source='crawler' AND closing_date < date('now')"); con.commit(); con.close()
+    return n
+
+if __name__ == "__main__": print("Added", run(), "new Lesotho vacancies")

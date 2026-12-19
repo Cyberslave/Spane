@@ -1,0 +1,20 @@
+# Vacancy sources for the crawler: one RSS feed or job-listing page URL per line.
+# Only add sites whose terms and robots.txt allow automated reading. The crawler keeps Lesotho jobs only,
+# stores title/company/location/short summary plus a link back to the original, and expires them after 30 days.
+
+
+# Job board listing pages
+https://www.lesothoyp.com/jobs
+https://www.selibeng.com/jobs
+
+# Government
+https://www.gov.ls/
+# UN Agencies (check their specific job pages)
+https://jobs.unicef.org/
+https://www.unfpa.org/jobs
+
+
+https://www.linkedin.com › jobs › jobs-in-lesotho
+https://skyjobsls.com
+
+https://remote4africa.com › remote-jobs › ls
